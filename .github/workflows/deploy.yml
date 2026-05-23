@@ -1,0 +1,151 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+  ECS_CLUSTER: genai-platform-cluster
+  ECS_SERVICE: genai-platform-service
+  TASK_DEF_FILE: infrastructure/ecs-task-definition.json
+
+jobs:
+  # ── Test ──────────────────────────────────────────────────────────────────
+  test-backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest pytest-asyncio httpx
+
+      - name: Run tests
+        env:
+          ANTHROPIC_API_KEY: test-key-ci
+        run: pytest tests/ -v --tb=short
+
+  test-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  # ── Build & Push ──────────────────────────────────────────────────────────
+  build-and-push:
+    needs: [test-backend, test-frontend]
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: tag
+        run: echo "tag=${{ github.sha }}" >> $GITHUB_OUTPUT
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push backend image
+        run: |
+          docker build -t $ECR_REGISTRY/genai-platform/backend:${{ steps.tag.outputs.tag }} \
+                       -t $ECR_REGISTRY/genai-platform/backend:latest \
+                       ./backend
+          docker push $ECR_REGISTRY/genai-platform/backend:${{ steps.tag.outputs.tag }}
+          docker push $ECR_REGISTRY/genai-platform/backend:latest
+
+      - name: Build & push frontend image
+        run: |
+          docker build \
+            --build-arg VITE_API_URL=/api \
+            -t $ECR_REGISTRY/genai-platform/frontend:${{ steps.tag.outputs.tag }} \
+            -t $ECR_REGISTRY/genai-platform/frontend:latest \
+            ./frontend
+          docker push $ECR_REGISTRY/genai-platform/frontend:${{ steps.tag.outputs.tag }}
+          docker push $ECR_REGISTRY/genai-platform/frontend:latest
+
+  # ── Deploy ────────────────────────────────────────────────────────────────
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Substitute image tag in task definition
+        run: |
+          TAG=${{ needs.build-and-push.outputs.image-tag }}
+          sed -i "s/IMAGE_TAG/$TAG/g; s/ACCOUNT_ID/${{ secrets.AWS_ACCOUNT_ID }}/g" \
+            ${{ env.TASK_DEF_FILE }}
+
+      - name: Update backend container in task definition
+        id: task-def-backend
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ${{ env.TASK_DEF_FILE }}
+          container-name: backend
+          image: ${{ env.ECR_REGISTRY }}/genai-platform/backend:${{ needs.build-and-push.outputs.image-tag }}
+
+      - name: Update frontend container in task definition
+        id: task-def-frontend
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ${{ steps.task-def-backend.outputs.task-definition }}
+          container-name: frontend
+          image: ${{ env.ECR_REGISTRY }}/genai-platform/frontend:${{ needs.build-and-push.outputs.image-tag }}
+
+      - name: Deploy to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def-frontend.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          force-new-deployment: true
+
+      - name: Smoke test production
+        run: |
+          sleep 20
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" https://yourdomain.com/api/health)
+          if [ "$STATUS" != "200" ]; then
+            echo "Health check failed with status $STATUS"
+            exit 1
+          fi
+          echo "Deployment successful — /api/health → $STATUS"
