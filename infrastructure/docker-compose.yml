@@ -12,7 +12,7 @@ services:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - VECTOR_DB_PATH=/data/faiss
     volumes:
-      - ./backend/app:/app/app   # hot-reload in dev
+      - ./backend/app:/app/app   # hot-reload for backend code
       - faiss-data:/data/faiss
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
